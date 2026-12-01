@@ -4,6 +4,7 @@ youtube-comment-downloader
 pandas
 matplotlib
 seaborn
+wordcloud
 torch
 transformers
 emoji
