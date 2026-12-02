@@ -1,23 +1,36 @@
+import os
 import re
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
 import seaborn as sns
 from wordcloud import WordCloud
+from sklearn.feature_extraction.text import CountVectorizer
 from youtube_comment_downloader import YoutubeCommentDownloader, SORT_BY_POPULAR
 from pysentimiento import create_analyzer
 
 # Configuración general de la página
-st.set_page_config(page_title="Análisis de Sentimientos YouTube", page_icon="📊", layout="wide")
+st.set_page_config(page_title="Análisis de Sentimientos YouTube Pro", page_icon="📊", layout="wide")
 
 DEFAULT_VIDEO_URL = "https://youtu.be/vQjNyUr0jiI?si=AOImNYEiTFQV5xeR"
+CSV_RESPALDO = "comentarios_procesados.csv"
 
-# Cargar modelo preentrenado en caché para evitar recargas
+STOPWORDS_COMUNES = [
+    "de", "la", "que", "el", "en", "y", "a", "los", "un", "una", "con", "no", "es",
+    "para", "mi", "se", "del", "al", "lo", "este", "por", "las", "como", "más", "pero",
+    "sus", "le", "ya", "o", "fue", "ha", "sí", "porque", "esta", "son", "entre", "cuando",
+    "muy", "sin", "sobre", "también", "me", "hasta", "hay", "donde", "quien", "desde",
+    "todo", "nos", "durante", "todos", "uno", "les", "ni", "contra", "otros", "ese", "eso",
+    "the", "and", "to", "of", "a", "is", "in", "it", "this", "that", "for", "on", "with"
+]
+
+# Cargar modelos preentrenados en caché (Sentimiento y Emociones)
 @st.cache_resource
-def cargar_modelo():
-    return create_analyzer(task="sentiment", lang="es")
+def cargar_modelos():
+    sentiment_analyzer = create_analyzer(task="sentiment", lang="es")
+    emotion_analyzer = create_analyzer(task="emotion", lang="es")
+    return sentiment_analyzer, emotion_analyzer
 
-# Limpiar texto conservando emojis y signos expresivos
 def limpiar_texto(texto):
     texto = str(texto)
     texto = re.sub(r'http\S+|www\.\S+', '', texto)
@@ -32,7 +45,6 @@ def parse_votes(v):
         return int(float(v.replace('M', '')) * 1000000)
     return int(v) if v.isdigit() else 0
 
-# Ejecutar pipeline de extracción, limpieza e inferencia en caché
 @st.cache_data(show_spinner=False)
 def procesar_video(url, max_comentarios=300):
     downloader = YoutubeCommentDownloader()
@@ -54,40 +66,76 @@ def procesar_video(url, max_comentarios=300):
     df['likes'] = df['votes'].apply(parse_votes)
     df.reset_index(drop=True, inplace=True)
 
-    analyzer = cargar_modelo()
-    preds = analyzer.predict(df['text_clean'].tolist())
-    mapa = {'POS': 'Positivo', 'NEU': 'Neutral', 'NEG': 'Negativo'}
+    sentiment_analyzer, emotion_analyzer = cargar_modelos()
+    textos = df['text_clean'].tolist()
 
-    df['sentimiento'] = [p.output for p in preds]
-    df['sentimiento_label'] = df['sentimiento'].map(mapa)
-    df['prob_POS'] = [round(p.probas['POS'], 4) for p in preds]
-    df['prob_NEU'] = [round(p.probas['NEU'], 4) for p in preds]
-    df['prob_NEG'] = [round(p.probas['NEG'], 4) for p in preds]
+    # Inferencia de sentimiento
+    preds_sent = sentiment_analyzer.predict(textos)
+    mapa_sent = {'POS': 'Positivo', 'NEU': 'Neutral', 'NEG': 'Negativo'}
+    df['sentimiento'] = [p.output for p in preds_sent]
+    df['sentimiento_label'] = df['sentimiento'].map(mapa_sent)
+    df['prob_POS'] = [round(p.probas['POS'], 4) for p in preds_sent]
+    df['prob_NEU'] = [round(p.probas['NEU'], 4) for p in preds_sent]
+    df['prob_NEG'] = [round(p.probas['NEG'], 4) for p in preds_sent]
     df['confianza'] = df[['prob_POS', 'prob_NEU', 'prob_NEG']].max(axis=1)
+
+    # Inferencia de emoción específica
+    preds_emo = emotion_analyzer.predict(textos)
+    mapa_emo = {
+        'joy': 'Alegría', 'sadness': 'Tristeza', 'anger': 'Enojo',
+        'surprise': 'Sorpresa', 'disgust': 'Disgusto', 'fear': 'Miedo', 'others': 'Otra / Neutral'
+    }
+    df['emocion'] = [mapa_emo.get(p.output, p.output) for p in preds_emo]
+
+    # Métrica de Impacto Emocional ponderado por likes
+    df['impacto_emocional'] = (df['confianza'] * (df['likes'] + 1)).round(2)
     return df
 
-# Interfaz principal
-st.title("📊 Pipeline de Análisis de Sentimientos en YouTube")
-st.markdown("Extracción real de comentarios, limpieza de texto e inferencia con **RoBERTa (`pysentimiento`)**.")
+def obtener_ngrams(serie_textos, n=2, top_k=10):
+    textos_validos = [t for t in serie_textos.dropna() if len(t.split()) >= n]
+    if not textos_validos:
+        return pd.DataFrame(columns=['Frase', 'Frecuencia'])
+    vec = CountVectorizer(ngram_range=(n, n), stop_words=STOPWORDS_COMUNES)
+    try:
+        bag = vec.fit_transform(textos_validos)
+        sum_words = bag.sum(axis=0)
+        words_freq = [(word, int(sum_words[0, idx])) for word, idx in vec.vocabulary_.items()]
+        words_freq = sorted(words_freq, key=lambda x: x[1], reverse=True)[:top_k]
+        return pd.DataFrame(words_freq, columns=['Frase', 'Frecuencia'])
+    except ValueError:
+        return pd.DataFrame(columns=['Frase', 'Frecuencia'])
 
-# Barra lateral de controles y escenarios
+# Interfaz principal
+st.title("📊 Pipeline Avanzado de Análisis de Sentimientos en YouTube")
+st.markdown("Extracción real de comentarios, NLP con **RoBERTa (`pysentimiento`)**, detección de emociones, N-gramas e impacto ponderado.")
+
+# Barra lateral
 st.sidebar.header("⚙️ Configuración del Pipeline")
 video_url = st.sidebar.text_input("URL del video de YouTube:", value=DEFAULT_VIDEO_URL)
 limite = st.sidebar.slider("Máximo de comentarios a extraer:", min_value=50, max_value=1000, value=250, step=50)
+usar_csv = st.sidebar.checkbox("Usar CSV preprocesado si está disponible (carga rápida)", value=True)
 
-# Cargar datos iniciales o desde CSV preprocesado si existe y coincide la URL
-with st.spinner("Extrayendo comentarios reales y ejecutando modelo Transformer..."):
-    try:
-        df = procesar_video(video_url, max_comentarios=limite)
-    except Exception as e:
-        st.error(f"Error al procesar el video: {e}")
-        st.stop()
+# Carga de datos (respaldo rápido CSV o extracción en vivo)
+if usar_csv and video_url == DEFAULT_VIDEO_URL and os.path.exists(CSV_RESPALDO):
+    df = pd.read_csv(CSV_RESPALDO)
+    if 'impacto_emocional' not in df.columns:
+        df['impacto_emocional'] = (df['confianza'] * (df['likes'] + 1)).round(2)
+    if 'emocion' not in df.columns:
+        df['emocion'] = 'No calculada'
+    st.sidebar.success("Cargado desde comentarios_procesados.csv")
+else:
+    with st.spinner("Extrayendo comentarios reales y ejecutando modelos Transformer..."):
+        try:
+            df = procesar_video(video_url, max_comentarios=limite)
+        except Exception as e:
+            st.error(f"Error al procesar el video: {e}")
+            st.stop()
 
 if df.empty:
     st.warning("No se encontraron comentarios disponibles para este video.")
     st.stop()
 
-# Filtros interactivos de exploración
+# Filtros interactivos
 st.sidebar.header("🔍 Filtros de Escenario")
 sentimientos_sel = st.sidebar.multiselect(
     "Filtrar por sentimiento:",
@@ -115,7 +163,7 @@ col4.metric("Confianza Media", f"{df_filtrado['confianza'].mean():.1%}" if len(d
 
 st.divider()
 
-# Visualizaciones
+# Fila 1 de gráficas: Distribución de sentimientos + Desglose de emociones
 c1, c2 = st.columns(2)
 colores = {'Positivo': '#2ecc71', 'Neutral': '#95a5a6', 'Negativo': '#e74c3c'}
 orden = ['Positivo', 'Neutral', 'Negativo']
@@ -132,51 +180,87 @@ with c1:
     st.pyplot(fig1)
 
 with c2:
-    st.subheader("Distribución de Confianza por Clase")
+    st.subheader("Emociones Detectadas en la Audiencia")
     fig2, ax2 = plt.subplots(figsize=(6, 4))
-    if not df_filtrado.empty:
-        sns.boxplot(data=df_filtrado, x='sentimiento_label', y='confianza', order=orden, palette=colores, ax=ax2)
-    ax2.set_xlabel("Sentimiento")
-    ax2.set_ylabel("Probabilidad (Confianza)")
+    conteo_emo = df_filtrado['emocion'].value_counts()
+    sns.barplot(x=conteo_emo.values, y=conteo_emo.index, palette="viridis", ax=ax2)
+    ax2.set_xlabel("Cantidad de comentarios")
+    ax2.set_ylabel("Emoción")
     st.pyplot(fig2)
 
+st.divider()
 
-# Nube de palabras de los comentarios filtrados
-st.subheader("☁️ Nube de Palabras de los Comentarios")
-texto_wc = " ".join(df_filtrado['text_clean'].dropna().tolist())
-stopwords_comunes = {
-    "de", "la", "que", "el", "en", "y", "a", "los", "un", "una", "con", "no", "es",
-    "para", "mi", "se", "del", "al", "lo", "este", "por", "las", "como", "más", "pero",
-    "the", "and", "to", "of", "a", "is", "in", "it", "this", "that", "for", "on"
-}
-if texto_wc.strip():
-    wc = WordCloud(
-        width=800,
-        height=350,
-        background_color="white",
-        stopwords=stopwords_comunes,
-        colormap="viridis",
-        min_font_size=10
-    ).generate(texto_wc)
-    fig_wc, ax_wc = plt.subplots(figsize=(10, 4))
-    ax_wc.imshow(wc, interpolation="bilinear")
-    ax_wc.axis("off")
-    plt.tight_layout(pad=0)
-    st.pyplot(fig_wc)
+# Fila 2: Nubes de palabras segmentadas (Positivos vs Negativos)
+st.subheader("☁️ Contraste de Vocabulario: Positivos vs. Negativos")
+wc_col1, wc_col2 = st.columns(2)
+stop_set = set(STOPWORDS_COMUNES)
 
-# Tabla de resultados
-st.subheader("📋 Comentarios Clasificados")
+with wc_col1:
+    st.markdown("**Comentarios Positivos**")
+    txt_pos = " ".join(df_filtrado[df_filtrado['sentimiento_label'] == 'Positivo']['text_clean'].dropna())
+    if txt_pos.strip():
+        wc_pos = WordCloud(width=600, height=300, background_color="white", stopwords=stop_set, colormap="Greens", min_font_size=10).generate(txt_pos)
+        fig_p, ax_p = plt.subplots(figsize=(6, 3))
+        ax_p.imshow(wc_pos, interpolation="bilinear")
+        ax_p.axis("off")
+        st.pyplot(fig_p)
+    else:
+        st.info("Sin suficientes comentarios positivos para generar nube.")
+
+with wc_col2:
+    st.markdown("**Comentarios Negativos**")
+    txt_neg = " ".join(df_filtrado[df_filtrado['sentimiento_label'] == 'Negativo']['text_clean'].dropna())
+    if txt_neg.strip():
+        wc_neg = WordCloud(width=600, height=300, background_color="white", stopwords=stop_set, colormap="Reds", min_font_size=10).generate(txt_neg)
+        fig_n, ax_n = plt.subplots(figsize=(6, 3))
+        ax_n.imshow(wc_neg, interpolation="bilinear")
+        ax_n.axis("off")
+        st.pyplot(fig_n)
+    else:
+        st.info("Sin suficientes comentarios negativos para generar nube.")
+
+st.divider()
+
+# Fila 3: Extracción de N-gramas (Bigramas y Trigramas)
+st.subheader("🗣️ Frases Más Repetidas (Bigramas y Trigramas)")
+ng1, ng2 = st.columns(2)
+with ng1:
+    st.markdown("**Top 10 Bigramas (pares de palabras)**")
+    st.dataframe(obtener_ngrams(df_filtrado['text_clean'], n=2, top_k=10), use_container_width=True, hide_index=True)
+with ng2:
+    st.markdown("**Top 10 Trigramas (frases de 3 palabras)**")
+    st.dataframe(obtener_ngrams(df_filtrado['text_clean'], n=3, top_k=10), use_container_width=True, hide_index=True)
+
+st.divider()
+
+# Tabla de resultados ordenada por Impacto Emocional + Botón de descarga
+st.subheader("📋 Comentarios Clasificados (Ordenados por Impacto Emocional)")
+df_mostrar = df_filtrado.sort_values(by='impacto_emocional', ascending=False)
 st.dataframe(
-    df_filtrado[['author', 'text_clean', 'sentimiento_label', 'confianza', 'likes', 'time']],
+    df_mostrar[['author', 'text_clean', 'sentimiento_label', 'emocion', 'confianza', 'likes', 'impacto_emocional']],
     use_container_width=True
 )
 
-# Simulador en vivo para probar frases nuevas
+csv_bytes = df_mostrar.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
+st.download_button(
+    label="⬇️ Descargar resultados filtrados en CSV",
+    data=csv_bytes,
+    file_name="sentimientos_youtube_filtrados.csv",
+    mime="text/csv"
+)
+
+# Simulador en vivo
 st.divider()
 st.subheader("🧪 Prueba el Modelo en Tiempo Real")
-texto_prueba = st.text_input("Escribe un comentario de prueba para evaluar el modelo:")
+texto_prueba = st.text_input("Escribe un comentario de prueba para evaluar sentimiento y emoción:")
 if texto_prueba:
-    modelo = cargar_modelo()
-    res = modelo.predict(limpiar_texto(texto_prueba))
-    mapa = {'POS': 'Positivo 🙂', 'NEU': 'Neutral 😑', 'NEG': 'Negativo 😠'}
-    st.info(f"**Predicción:** {mapa[res.output]} | **Probabilidades:** POS: `{res.probas['POS']:.2%}`, NEU: `{res.probas['NEU']:.2%}`, NEG: `{res.probas['NEG']:.2%}`")
+    s_mod, e_mod = cargar_modelos()
+    limpio = limpiar_texto(texto_prueba)
+    res_s = s_mod.predict(limpio)
+    res_e = e_mod.predict(limpio)
+    mapa_s = {'POS': 'Positivo 🙂', 'NEU': 'Neutral 😑', 'NEG': 'Negativo 😠'}
+    mapa_e = {'joy': 'Alegría', 'sadness': 'Tristeza', 'anger': 'Enojo', 'surprise': 'Sorpresa', 'disgust': 'Disgusto', 'fear': 'Miedo', 'others': 'Neutral'}
+    st.info(
+        f"**Sentimiento:** {mapa_s[res_s.output]} | **Emoción:** {mapa_e.get(res_e.output, res_e.output)} | "
+        f"**Probabilidades:** POS `{res_s.probas['POS']:.2%}`, NEU `{res_s.probas['NEU']:.2%}`, NEG `{res_s.probas['NEG']:.2%}`"
+    )
