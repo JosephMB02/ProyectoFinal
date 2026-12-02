@@ -5,6 +5,8 @@ pandas
 matplotlib
 seaborn
 wordcloud
+scikit-learn
+langdetect
 torch
 transformers
 emoji
